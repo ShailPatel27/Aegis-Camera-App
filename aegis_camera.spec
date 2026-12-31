@@ -1,10 +1,13 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 from PyInstaller.utils.hooks import collect_all, collect_data_files
+from cv2.data import haarcascades
+from pathlib import Path
 
 mp_datas, mp_binaries, hiddenimports = collect_all("mediapipe")
 hiddenimports += ["lap", "ultralytics.trackers.bot_sort", "ultralytics.trackers.byte_tracker"]
 datas = [
+    (str(Path(haarcascades) / "haarcascade_frontalface_default.xml"), "cv2/data"),
     ("assets/icons/icon.ico", "assets/icons"),
     ("models/yolov8n.pt", "models"),
     ("models/hand_landmarker.task", "models"),

@@ -672,6 +672,8 @@ class LivePage(QWidget):
 
     def _start_worker_instance(self):
         worker = AIWorker(self._toggle_map(), camera_index=self.selected_camera_index)
+        if worker.face_engine.face_cascade.empty():
+            self._log_activity("face:model", "Face detection unavailable. Reinstall Aegis Camera to restore the model.")
         worker.raw_frame_ready.connect(self._on_raw_frame_ready)
         worker.frame_ready.connect(self.update_ui)
         worker.start()

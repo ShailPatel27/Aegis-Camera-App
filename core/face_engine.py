@@ -20,7 +20,11 @@ from config.settings import (
 class FaceEngine:
     def __init__(self):
         cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-        self.face_cascade = cv2.CascadeClassifier(cascade_path)
+        self.face_cascade = cv2.CascadeClassifier()
+        try:
+            self.face_cascade.load(cascade_path)
+        except cv2.error:
+            self.face_cascade = cv2.CascadeClassifier()
         self.db_path = Path(FACE_DB_PATH)
         self._last_registry_mtime = None
         self.registry = self._load_registry()
@@ -82,6 +86,8 @@ class FaceEngine:
         return True
 
     def detect_faces(self, frame):
+        if self.face_cascade.empty():
+            return []
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         faces = self.face_cascade.detectMultiScale(
             gray,

@@ -1,7 +1,7 @@
 [Setup]
 AppId={{A7E28CCC-C096-4D82-B749-126AEFB34499}
 AppName=Aegis Camera
-AppVersion=1.0.0
+AppVersion=1.0.1
 AppPublisher=Lenex
 AppSupportURL=https://me.lenex.dev/aegis
 DefaultDirName={localappdata}\Programs\Aegis Camera

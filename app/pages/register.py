@@ -246,6 +246,11 @@ class RegisterPage(QWidget):
         return chosen
 
     def on_live_frame(self, frame):
+        if not self.isVisible():
+            return
+        if self.face_engine.face_cascade.empty():
+            self.set_status("Face detection unavailable. Reinstall Aegis Camera to restore the model.")
+            return
         now = time.time()
         # Throttle heavy face processing/rendering on UI thread.
         if (now - self._last_preview_ts) < self._preview_interval_s:

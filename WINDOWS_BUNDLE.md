@@ -6,6 +6,10 @@ Build on Windows x64 with Python 3.11 and Inno Setup 6. Follow the virtual envir
 - `models/hand_landmarker.task` from MediaPipe Tasks
 - `bin/ffmpeg.exe` with the libx264 encoder
 
+The spec copies the frontal-face classifier from the installed OpenCV package into `_internal/cv2/data`. The packaged self-test runs 20 synthetic frames through the detection worker and registration preview and fails if the classifier is missing.
+
+Run `venv\Scripts\python.exe -m unittest discover -s tests -p test_continuous_feed.py -v` for the offline recording regression test. It checks the missing-model fallback and verifies two consecutive playable video segments without opening a webcam or uploading footage.
+
 These binary inputs are bundled in the installer and excluded from Git. Use the corresponding upstream releases and review the distributions' license and source notices when packaging. The desktop runtime also includes PyQt5, PyTorch and OpenCV.
 
 Run `build_windows.bat`. Set the `ISCC` environment variable to the compiler executable if installed in a custom directory. The build uses the tracked PyInstaller spec, runs the offline test, then writes `release\Aegis-Camera-Setup.exe`. The offline test exercises the login and dashboard windows, settings persistence, object tracking, the hand landmark model and FFmpeg without opening a webcam or using a real account.

@@ -1,5 +1,19 @@
 # Windows release
 
+## Publisher signing
+
+For signed builds, install the Windows SDK signing tools and configure a publicly trusted code-signing certificate with private-key access in the current user's Personal certificate store. Select the publisher by thumbprint before running the build.
+
+```powershell
+Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Select-Object Subject, Thumbprint, NotAfter
+$env:AEGIS_SIGNING_THUMBPRINT = 'REPLACE_WITH_CERTIFICATE_THUMBPRINT'
+.\build_windows.bat
+```
+
+The build signs and timestamps the app before packaging and the installer after compilation. It verifies both signatures and generates the checksum last. If signing is requested and fails, stop the release. Without a thumbprint the build produces unsigned files. Keep private keys out of the repository. [Microsoft explains how SmartScreen reputation affects new downloads](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation).
+
+## Packaging
+
 Build on Windows x64 with Python 3.11 and Inno Setup 6. Follow the virtual environment setup in the README. Place the following release inputs in the project directory.
 
 - `models/yolov8n.pt` from Ultralytics YOLOv8

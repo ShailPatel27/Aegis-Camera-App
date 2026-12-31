@@ -1,5 +1,3 @@
-import re
-from pathlib import Path
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
@@ -111,7 +109,7 @@ class SettingsPage(QWidget):
         root.addWidget(title)
 
         note = QLabel(
-            "Adjust key camera settings, then save to persist into config/settings.py.\n"
+            "Save your settings on this computer.\n"
             "AI toggles are managed from Live/Monitor and synced via database."
         )
         note.setStyleSheet("color: #94a3b8;")
@@ -309,34 +307,10 @@ class SettingsPage(QWidget):
         self.status_label.setStyleSheet(f"color: {color};")
         self.status_label.setText(text)
 
-    @staticmethod
-    def _format_value(value):
-        if isinstance(value, bool):
-            return "True" if value else "False"
-        if isinstance(value, float):
-            return f"{value:.2f}".rstrip("0").rstrip(".")
-        return str(value)
-
-    def _write_values_to_settings_file(self, values):
-        settings_path = Path(app_settings.__file__)
-        text = settings_path.read_text(encoding="utf-8")
-
-        editable = set(getattr(app_settings, "SETTINGS_EDITABLE_KEYS", ()))
-        for key, value in values.items():
-            if key not in editable:
-                continue
-            pattern = rf"(?m)^{re.escape(key)}\s*=\s*.*$"
-            replacement = f"{key} = {self._format_value(value)}"
-            text, count = re.subn(pattern, replacement, text, count=1)
-            if count == 0:
-                raise ValueError(f"Setting key not found in file: {key}")
-
-        settings_path.write_text(text, encoding="utf-8")
-
     def save_settings(self):
         values = self._collect_values()
         try:
-            self._write_values_to_settings_file(values)
+            app_settings.save_settings(values)
         except Exception as exc:
             self._set_status(f"Save failed: {exc}", ok=False)
             return
@@ -361,7 +335,7 @@ class SettingsPage(QWidget):
                 widget.setValue(float(value))
 
         try:
-            self._write_values_to_settings_file(defaults)
+            app_settings.save_settings(defaults)
         except Exception as exc:
             self._set_status(f"Reset failed: {exc}", ok=False)
             return

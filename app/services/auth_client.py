@@ -1,16 +1,15 @@
 import json
 import os
-import time
-from datetime import datetime, timezone
+import base64
+import threading
+import sys
 from pathlib import Path
 from typing import Dict, Optional, Tuple
-from urllib.parse import urlparse, urlunparse
 from uuid import uuid4
 
 import cv2
 import requests
 from dotenv import load_dotenv
-from supabase import create_client
 
 from config.settings import (
     CAMERA_INDEX,
@@ -26,23 +25,17 @@ from config.settings import (
 )
 
 
-load_dotenv()
+if not getattr(sys, "frozen", False):
+    load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
 
 class AuthClient:
     def __init__(self):
-        self.base_url = os.getenv("MONITOR_BACKEND_URL", "https://api.aegis.lenex.dev").rstrip("/")
-        self.api_base = f"{self.base_url}/api/v1/auth"
+        self.base_url = os.getenv("MONITOR_BACKEND_URL", "https://me.lenex.dev/aegis").rstrip("/")
         self.session_path = Path("data/auth/session.json")
-        self.supabase = None
-
-        supabase_url = os.getenv("SUPABASE_URL")
-        supabase_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_ANON_KEY")
-        if supabase_url and supabase_key:
-            try:
-                self.supabase = create_client(supabase_url, supabase_key)
-            except Exception:
-                self.supabase = None
+        self._lock = threading.RLock()
+        self._closed_tokens = set()
+        self._face_version = None
 
     @staticmethod
     def _ai_toggle_defaults() -> Dict[str, bool]:
@@ -77,20 +70,37 @@ class AuthClient:
         return merged
 
     def _save_session(self, token: str, user: Dict, camera: Optional[Dict] = None):
-        self.session_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"token": token, "user": user, "camera": camera or {}}
-        self.session_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        with self._lock:
+            if token in self._closed_tokens:
+                return
+            self.session_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {"token": token, "user": user, "camera": camera or {}, "server": self.base_url}
+            tmp = self.session_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            tmp.replace(self.session_path)
 
     def clear_session(self):
-        if self.session_path.exists():
-            self.session_path.unlink()
+        with self._lock:
+            session = self.load_session()
+            if session:
+                self._closed_tokens.add(session["token"])
+                threading.Thread(target=self._logout, args=(session["token"],), daemon=True).start()
+            self.session_path.unlink(missing_ok=True)
+            self._face_version = None
+            Path(FACE_DB_PATH).unlink(missing_ok=True)
+
+    def _logout(self, token):
+        try:
+            self._request("POST", "/api/v1/auth/logout", headers=self._auth_headers(token), timeout=8)
+        except requests.RequestException:
+            pass
 
     def load_session(self) -> Optional[Dict]:
         if not self.session_path.exists():
             return None
         try:
             data = json.loads(self.session_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and data.get("token") and data.get("user"):
+            if isinstance(data, dict) and data.get("token") and data.get("user") and data.get("server") == self.base_url:
                 return data
         except Exception:
             pass
@@ -155,118 +165,39 @@ class AuthClient:
         return fallback
 
     @staticmethod
-    def _extract_public_url(public_result) -> Optional[str]:
-        if isinstance(public_result, str):
-            return public_result
-        if isinstance(public_result, dict):
-            if isinstance(public_result.get("publicURL"), str):
-                return public_result["publicURL"]
-            data = public_result.get("data")
-            if isinstance(data, dict):
-                if isinstance(data.get("publicUrl"), str):
-                    return data["publicUrl"]
-                if isinstance(data.get("publicURL"), str):
-                    return data["publicURL"]
-        return None
-
-    def _upload_alert_image(self, camera_id: str, frame_bgr, alert_type: str) -> Optional[str]:
-        if not self.supabase or frame_bgr is None or not camera_id:
+    def _jpeg(frame):
+        if frame is None:
             return None
+        height, width = frame.shape[:2]
+        if width > 800:
+            frame = cv2.resize(frame, (800, round(height * 800 / width)))
+        ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        return "data:image/jpeg;base64," + base64.b64encode(encoded).decode("ascii") if ok else None
 
-        ok, encoded = cv2.imencode(".jpg", frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-        if not ok:
-            return None
+    def _request(self, method, path, **kwargs):
+        return requests.request(method, self.base_url + path, allow_redirects=False, **kwargs)
 
-        object_path = f"images/{int(time.time() * 1000)}_{alert_type}_{uuid4().hex[:8]}.jpg"
-        content = encoded.tobytes()
-        storage = self.supabase.storage.from_(camera_id)
-
-        try:
-            storage.upload(
-                path=object_path,
-                file=content,
-                file_options={"content-type": "image/jpeg", "upsert": "true"},
-            )
-        except TypeError:
-            storage.upload(object_path, content)
-
-        public_result = storage.get_public_url(object_path)
-        return self._extract_public_url(public_result)
-
-    def upload_face_image(self, session: Dict, name: str, frame_bgr) -> Optional[str]:
-        if not isinstance(session, dict):
-            return None
-        camera = session.get("camera") if isinstance(session.get("camera"), dict) else {}
-        camera_id = camera.get("id")
-        if not self.supabase or not camera_id or frame_bgr is None:
-            return None
-
-        ok, encoded = cv2.imencode(".jpg", frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
-        if not ok:
-            return None
-
-        safe_name = "".join(c if c.isalnum() or c in ("_", "-") else "_" for c in (name or "user")).strip("_")
-        safe_name = safe_name or "user"
-        object_path = f"users/{safe_name}_{int(time.time() * 1000)}_{uuid4().hex[:8]}.jpg"
-        content = encoded.tobytes()
-        storage = self.supabase.storage.from_(camera_id)
-        try:
-            storage.upload(
-                path=object_path,
-                file=content,
-                file_options={"content-type": "image/jpeg", "upsert": "true"},
-            )
-        except TypeError:
-            storage.upload(object_path, content)
-        public_result = storage.get_public_url(object_path)
-        return self._extract_public_url(public_result)
-
-    def _candidate_base_urls(self):
-        return [self.base_url]
-
-    def _request_with_port_fallback(self, method: str, path: str, **kwargs):
-        last_exc = None
-        for base in self._candidate_base_urls():
-            url = f"{base}{path}"
-            try:
-                return requests.request(method, url, **kwargs)
-            except requests.RequestException as exc:
-                last_exc = exc
-                continue
-        if last_exc is not None:
-            raise last_exc
-        raise ValueError("Request failed")
+    def _device_id(self):
+        path = self.session_path.with_name("device.txt")
+        if not path.is_file():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(str(uuid4()), encoding="ascii")
+        return path.read_text(encoding="ascii").strip()
 
     def _get_existing_camera(self, token: str) -> Optional[Dict]:
-        for attempt in range(2):
-            get_resp = self._request_with_port_fallback(
-                "GET",
-                "/api/cameras",
-                headers=self._auth_headers(token),
-                timeout=20,
-            )
-            if get_resp.status_code in (401, 403):
-                raise PermissionError("Session expired")
-
-            if get_resp.ok:
-                cameras = get_resp.json()
-                if isinstance(cameras, list) and len(cameras) > 0:
-                    preferred = next(
-                        (c for c in cameras if int(c.get("selected_camera", -1)) == int(CAMERA_INDEX)),
-                        cameras[0],
-                    )
-                    return self._merge_camera_with_defaults(preferred)
-                return None
-
-            # Occasionally backend routes may not be ready yet on first request.
-            if get_resp.status_code == 404 and attempt == 0:
-                time.sleep(0.35)
-                continue
-            break
+        response = self._request("GET", "/api/cameras/", headers=self._auth_headers(token), timeout=20)
+        if response.status_code in (401, 403):
+            raise PermissionError("Session expired")
+        if not response.ok:
+            raise ValueError("Could not load cameras. Please try again.")
+        device_id = self._device_id()
+        for camera in response.json():
+            if camera.get("device_id") == device_id:
+                return self._merge_camera_with_defaults(camera)
         return None
 
     def get_current_user(self, token: str) -> Dict:
-        response = self._request_with_port_fallback(
+        response = self._request(
             "GET",
             "/api/v1/auth/me",
             headers=self._auth_headers(token),
@@ -281,77 +212,24 @@ class AuthClient:
             raise ValueError("Invalid user payload from backend")
         return payload
 
-    def _refresh_token(self, token: str) -> Optional[str]:
-        response = self._request_with_port_fallback(
-            "POST",
-            "/api/v1/auth/refresh",
-            headers=self._auth_headers(token),
-            timeout=20,
-        )
-        if not response.ok:
-            return None
-        payload = response.json()
-        if isinstance(payload, dict):
-            next_token = payload.get("token")
-            if isinstance(next_token, str) and next_token:
-                return next_token
-        return None
-
     def refresh_session(self, session: Dict) -> Dict:
-        if not isinstance(session, dict):
-            raise ValueError("Missing session")
-        token = session.get("token")
-        if not token:
-            raise ValueError("Missing session token")
-
-        active_token = token
-        try:
-            user = self.get_current_user(active_token)
-        except PermissionError:
-            refreshed = self._refresh_token(active_token)
-            if not refreshed:
-                raise
-            active_token = refreshed
-            user = self.get_current_user(active_token)
-
-        camera = self._get_existing_camera(active_token) or {}
-        self._save_session(active_token, user, camera)
-        return {"token": active_token, "user": user, "camera": camera}
+        token, user = session["token"], session["user"]
+        camera = self._get_existing_camera(token)
+        if not camera or camera["id"] != session["camera"]["id"]:
+            raise PermissionError("Camera removed. Sign in again to set it up.")
+        self._save_session(token, user, camera)
+        return {"token": token, "user": user, "camera": camera}
 
     def sync_faces_registry(self, session: Dict) -> Dict[str, Dict]:
-        if not isinstance(session, dict):
+        camera = session["camera"]
+        version = (camera["id"], camera.get("face_version"))
+        if self._face_version == version:
             return {}
-        if not self.supabase:
-            return {}
-
-        user = session.get("user") if isinstance(session.get("user"), dict) else {}
-        user_id = user.get("id")
-        camera = session.get("camera") if isinstance(session.get("camera"), dict) else {}
-        camera_id = str(camera.get("id") or "")
-        if not user_id:
-            return {}
-
-        face_rows = (
-            self.supabase.table("faces")
-            .select("id,name,embedding,role,image_url,samples")
-            .eq("user_id", user_id)
-            .execute()
-        ).data or []
-
-        profile_rows = (
-            self.supabase.table("profiles")
-            .select("profile_data_json")
-            .eq("user_id", user_id)
-            .limit(1)
-            .execute()
-        ).data or []
-        profile_json = profile_rows[0].get("profile_data_json") if profile_rows else {}
-        if not isinstance(profile_json, dict):
-            profile_json = {}
-        blacklist_targets = profile_json.get("blacklist_targets")
-        if not isinstance(blacklist_targets, dict):
-            blacklist_targets = {}
-
+        response = self._request("GET", "/api/v1/monitor/faces",
+                                 params={"camera_id": camera["id"]},
+                                 headers=self._auth_headers(session["token"]), timeout=20)
+        response.raise_for_status()
+        face_rows = response.json()["faces"]
         registry: Dict[str, Dict] = {}
         for row in face_rows:
             name = (row.get("name") or "").strip()
@@ -362,14 +240,6 @@ class AuthClient:
                 continue
 
             role = str(row.get("role") or "user").lower()
-            if role == "blacklist":
-                target = blacklist_targets.get(str(row.get("id")))
-                if isinstance(target, dict):
-                    apply_all = bool(target.get("apply_to_all", True))
-                    scoped_ids = [str(cid) for cid in (target.get("camera_ids") or [])]
-                    if not apply_all and camera_id and camera_id not in scoped_ids:
-                        role = "user"
-
             registry[name] = {
                 "centroid": self._normalize_embedding(embedding, len(embedding)),
                 "samples": int(row.get("samples") or 1),
@@ -377,9 +247,15 @@ class AuthClient:
                 "image_url": row.get("image_url"),
             }
 
-        db_path = Path(FACE_DB_PATH)
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        db_path.write_text(json.dumps(registry, indent=2), encoding="utf-8")
+        with self._lock:
+            if session["token"] in self._closed_tokens:
+                return {}
+            db_path = Path(FACE_DB_PATH)
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = db_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(registry), encoding="utf-8")
+            tmp.replace(db_path)
+            self._face_version = version
         return registry
 
     def _create_camera(self, token: str, user: Dict, camera_name: str) -> Dict:
@@ -387,13 +263,14 @@ class AuthClient:
         if not name:
             raise ValueError("Camera name cannot be empty.")
 
-        register_resp = self._request_with_port_fallback(
+        register_resp = self._request(
             "POST",
             "/api/cameras/register",
             headers={**self._auth_headers(token), "Content-Type": "application/json"},
             json={
                 "name": name,
                 "selected_camera": int(CAMERA_INDEX),
+                "device_id": self._device_id(),
                 "type": "webcam",
                 "location": None,
                 "config": {"ai_toggles": self._ai_toggle_defaults()},
@@ -461,30 +338,11 @@ class AuthClient:
         if not token or not camera_id:
             raise ValueError("Missing authenticated camera session")
 
-        selected = int(selected_camera)
-        payload = {
-            "selected_camera": selected,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        }
-
-        if self.supabase and user.get("id"):
-            supa_response = (
-                self.supabase.table("cameras")
-                .update(payload)
-                .eq("id", camera_id)
-                .eq("user_id", user.get("id"))
-                .execute()
-            )
-            rows = supa_response.data if isinstance(supa_response.data, list) else []
-            if rows:
-                camera = self._merge_camera_with_defaults(rows[0])
-            else:
-                camera["selected_camera"] = selected
-                camera = self._merge_camera_with_defaults(camera)
-        else:
-            camera["selected_camera"] = selected
-            camera = self._merge_camera_with_defaults(camera)
-
+        response = self._request("PATCH", f"/api/cameras/{camera_id}/config",
+                                 headers=self._auth_headers(token),
+                                 json={"selected_camera": int(selected_camera)}, timeout=20)
+        response.raise_for_status()
+        camera = self._merge_camera_with_defaults(response.json()["camera"])
         self._save_session(token, user, camera)
         return camera
 
@@ -513,11 +371,11 @@ class AuthClient:
         updated_camera = None
 
         # Primary write path: backend API, so monitor and camera stay in sync.
-        response = self._request_with_port_fallback(
+        response = self._request(
             "PATCH",
             f"/api/cameras/{camera_id}/config",
             headers={**self._auth_headers(token), "Content-Type": "application/json"},
-            json={"config": config},
+            json={"config": {"ai_toggles": {toggle_key: bool(enabled)}}},
             timeout=20,
         )
         if response.status_code in (401, 403):
@@ -527,24 +385,6 @@ class AuthClient:
             candidate = payload.get("camera") if isinstance(payload, dict) else None
             if isinstance(candidate, dict):
                 updated_camera = candidate
-        elif self.supabase and camera_id and user.get("id"):
-            # Fallback for transient backend issues.
-            user_id = user.get("id")
-            payload = {
-                "config": config,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            }
-            supa_response = (
-                self.supabase.table("cameras")
-                .update(payload)
-                .eq("id", camera_id)
-                .eq("user_id", user_id)
-                .execute()
-            )
-            if isinstance(supa_response.data, list) and supa_response.data:
-                updated_camera = supa_response.data[0]
-            else:
-                raise ValueError("Failed to update AI toggles")
         else:
             raise ValueError("Failed to update AI toggles")
 
@@ -565,7 +405,7 @@ class AuthClient:
         if not token or not camera_id:
             raise ValueError("Missing authenticated camera session")
 
-        response = self._request_with_port_fallback(
+        response = self._request(
             "PATCH",
             f"/api/cameras/{camera_id}/stream",
             headers={**self._auth_headers(token), "Content-Type": "application/json"},
@@ -603,11 +443,11 @@ class AuthClient:
         config = dict(current_config)
         config["feed_paused"] = bool(paused)
 
-        response = self._request_with_port_fallback(
+        response = self._request(
             "PATCH",
             f"/api/cameras/{camera_id}/config",
             headers={**self._auth_headers(token), "Content-Type": "application/json"},
-            json={"config": config},
+            json={"config": {"feed_paused": bool(paused)}},
             timeout=20,
         )
         if response.status_code in (401, 403):
@@ -628,7 +468,7 @@ class AuthClient:
 
     def register(self, name: str, email: str, password: str) -> Dict:
         try:
-            response = self._request_with_port_fallback(
+            response = self._request(
                 "POST",
                 "/api/v1/auth/register",
                 json={"name": name, "email": email, "password": password},
@@ -647,7 +487,7 @@ class AuthClient:
 
     def login(self, email: str, password: str) -> Dict:
         try:
-            response = self._request_with_port_fallback(
+            response = self._request(
                 "POST",
                 "/api/v1/auth/login",
                 json={"email": email, "password": password},
@@ -692,7 +532,7 @@ class AuthClient:
         resolved_image_url = image_url
         if not resolved_image_url and frame_bgr is not None:
             try:
-                resolved_image_url = self._upload_alert_image(camera_id, frame_bgr, alert_type)
+                resolved_image_url = self._jpeg(frame_bgr)
             except Exception:
                 resolved_image_url = None
 
@@ -705,7 +545,7 @@ class AuthClient:
             "metadata": metadata or {},
             "face_name": face_name,
         }
-        response = self._request_with_port_fallback(
+        response = self._request(
             "POST",
             "/api/v1/monitor/alerts",
             headers={**self._auth_headers(token), "Content-Type": "application/json"},
@@ -753,7 +593,7 @@ class AuthClient:
             "timestamp": timestamp_iso,
         }
 
-        response = self._request_with_port_fallback(
+        response = self._request(
             "POST",
             "/api/v1/monitor/analytics/ingest",
             headers={**self._auth_headers(token), "Content-Type": "application/json"},
@@ -786,39 +626,20 @@ class AuthClient:
 
         if embedding is None:
             raise ValueError("Missing face embedding")
-        normalized_embedding = self._normalize_embedding(embedding, 9216)
+        response = self._request("POST", "/api/v1/monitor/faces",
+                                 headers=self._auth_headers(session["token"]),
+                                 json={"name": clean_name, "role": role or "user",
+                                       "embedding": self._normalize_embedding(embedding),
+                                       "image_url": image_url}, timeout=20)
+        if not response.ok:
+            raise ValueError(self._response_error_message(response, "Face sync failed"))
+        return response.json()["face"]
 
-        if not self.supabase:
-            raise ValueError("Supabase client unavailable for face sync")
-
-        existing = (
-            self.supabase.table("faces")
-            .select("id")
-            .eq("user_id", user_id)
-            .eq("name", clean_name)
-            .limit(1)
-            .execute()
-        )
-        existing_rows = existing.data if isinstance(existing.data, list) else []
-
-        payload = {
-            "user_id": user_id,
-            "name": clean_name,
-            "role": role or "user",
-            "embedding": normalized_embedding,
-            "image_url": image_url,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        }
-
-        if existing_rows:
-            face_id = existing_rows[0].get("id")
-            response = self.supabase.table("faces").update(payload).eq("id", face_id).execute()
-        else:
-            payload["created_at"] = datetime.now(timezone.utc).isoformat()
-            response = self.supabase.table("faces").insert(payload).execute()
-
-        rows = response.data if isinstance(response.data, list) else []
-        return rows[0] if rows else {}
+    def delete_face(self, session, name):
+        response = self._request("DELETE", "/api/v1/monitor/faces",
+                                 headers=self._auth_headers(session["token"]),
+                                 params={"name": name}, timeout=15)
+        response.raise_for_status()
 
 
 auth_client = AuthClient()

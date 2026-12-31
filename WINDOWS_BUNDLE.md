@@ -1,34 +1,13 @@
-# Windows Bundle (AEGIS Camera)
+# Windows release
 
-This project can be packaged into a double-clickable Windows app using PyInstaller.
+Build on Windows x64 with Python 3.11 and Inno Setup 6. Follow the virtual environment setup in the README. Place the following release inputs in the project directory.
 
-## 1) Prerequisites
+- `models/yolov8n.pt` from Ultralytics YOLOv8
+- `models/hand_landmarker.task` from MediaPipe Tasks
+- `bin/ffmpeg.exe` with the libx264 encoder
 
-- Windows 10/11
-- Python virtual environment at `venv`
-- App dependencies installed (`requirements.txt`)
+These binary inputs are bundled in the installer and excluded from Git. Use the corresponding upstream releases and review the distributions' license and source notices when packaging. The desktop runtime also includes PyQt5, PyTorch and OpenCV.
 
-## 2) Build
+Run `build_windows.bat`. Set the `ISCC` environment variable to the compiler executable if installed in a custom directory. The build uses the tracked PyInstaller spec, runs the offline test, then writes `release\Aegis-Camera-Setup.exe`. The offline test exercises the login and dashboard windows, settings persistence, object tracking, the hand landmark model and FFmpeg without opening a webcam or using a real account.
 
-Run:
-
-```bat
-build_windows.bat
-```
-
-Output:
-
-- `dist\AEGIS Camera\AEGIS Camera.exe`
-
-## 3) Run
-
-Double-click:
-
-- `dist\AEGIS Camera\AEGIS Camera.exe`
-
-## 4) Notes
-
-- The bundle includes `models/`, `assets/`, `bin/` and required `data` folders.
-- `main.py` auto-switches working directory to the executable path when frozen, so relative paths keep working.
-- If you change model files or assets, rebuild.
-
+Test the installer in a clean Windows profile. Check that a fresh launch shows sign-in and that uninstall removes the program. Publish the setup file with the exact filename above and a SHA-256 checksum on a GitHub release. The monitor links to the latest stable release. Windows may show an unknown publisher warning for an unsigned build.

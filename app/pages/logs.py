@@ -1,9 +1,11 @@
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QWidget, QVBoxLayout, QListWidget
 from pathlib import Path
 from config.settings import LOCAL_LOG_FILE_PATH, LOCAL_LOG_UI_MAX_ITEMS, LOCAL_LOG_FILE_MAX_LINES
 
 class LogsPage(QWidget):
+    message_received = pyqtSignal(str)
+
     def __init__(self):
         super().__init__()
 
@@ -14,7 +16,12 @@ class LogsPage(QWidget):
         self.log_list.setFocusPolicy(Qt.NoFocus)
         layout.addWidget(self.log_list)
 
+        self.message_received.connect(self._append)
+
     def add_log(self, message):
+        self.message_received.emit(message)
+
+    def _append(self, message):
         self.log_list.insertItem(0, message)
         while self.log_list.count() > LOCAL_LOG_UI_MAX_ITEMS:
             self.log_list.takeItem(self.log_list.count() - 1)

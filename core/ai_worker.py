@@ -169,6 +169,7 @@ class AIWorker(QThread):
         while self.running:
             frame = self.camera.get_frame()
             if frame is None:
+                self.msleep(100)
                 continue
 
             if DISPLAY_MIRROR_FEED:

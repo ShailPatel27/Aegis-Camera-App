@@ -74,8 +74,8 @@ class LivePage(QWidget):
         self._sync_in_progress = False
         self._applying_remote_state = False
         self._remote_state_update_in_progress = False
-        self._recorder_starting = False
-        self._recorder_service = ChunkRecorderService()
+        self._pending_state = None
+        self._recorder_service = ChunkRecorderService(on_error=self._on_recording_error)
         self._toggle_sync_in_progress = set()
         self._ignore_remote_apply_until = 0.0
         self._analytics_last_push = 0.0
@@ -100,7 +100,7 @@ class LivePage(QWidget):
             "emergency": 30.0,
             "unknown_face": 12.0,
         }
-        self._manual_stop_override = False
+        self._manual_stop_override = True
         camera_from_session = None
         if isinstance(self.session, dict) and isinstance(self.session.get("camera"), dict):
             camera_from_session = self.session.get("camera", {}).get("selected_camera")
@@ -239,7 +239,8 @@ class LivePage(QWidget):
         self._refresh_toggles_from_db()
         self._update_control_buttons()
 
-        self.start_worker()
+        self.status.setText("AI: INACTIVE")
+        self._render_frame_to_label(self._inactive_frame(subtitle="Select a camera and press Start Feed"))
         self._sync_with_backend()
 
     def _bind_toggle(self, toggle, label, key):
@@ -252,33 +253,9 @@ class LivePage(QWidget):
         )
         toggle.toggled.connect(lambda checked, toggle_key=key: self._persist_toggle_change(toggle_key, checked))
 
-    def _discover_camera_indices(self, max_index=8):
-        discovered = []
-        for idx in range(max_index + 1):
-            cap = cv2.VideoCapture(idx)
-            try:
-                if cap is None or not cap.isOpened():
-                    continue
-                ok, _ = cap.read()
-                if ok:
-                    discovered.append(idx)
-            except Exception:
-                continue
-            finally:
-                try:
-                    cap.release()
-                except Exception:
-                    pass
-
-        if not discovered:
-            return [self.selected_camera_index]
-
-        if self.selected_camera_index not in discovered:
-            discovered.append(self.selected_camera_index)
-        return sorted(set(discovered))
-
     def _populate_camera_selector(self):
-        options = self._discover_camera_indices()
+        # Opening every device at sign-in can block the UI and trigger camera permissions.
+        options = sorted(set(range(9)) | {self.selected_camera_index})
         self.camera_selector.blockSignals(True)
         self.camera_selector.clear()
         for idx in options:
@@ -464,22 +441,14 @@ class LivePage(QWidget):
         finally:
             self._applying_remote_state = False
 
+    def _on_recording_error(self, message):
+        self._log_with_cooldown("upload:error", message, 30, time.time())
+
     def _start_recorder_service(self):
-        if self._recorder_starting or self._recorder_service.running:
-            return
-
-        self._recorder_starting = True
-
-        def _worker():
-            try:
-                self._recorder_service.start()
-                self._log_activity("recorder:start", "Recorder chunk upload service started.", "feed:start")
-            except Exception as exc:
-                self._log_activity("recorder:start:error", f"Recorder start failed: {exc}", "feed:start")
-            finally:
-                self._recorder_starting = False
-
-        threading.Thread(target=_worker, daemon=True).start()
+        try:
+            self._recorder_service.start()
+        except Exception as exc:
+            self._log_activity("recorder:start:error", f"Recorder start failed: {exc}", "feed:start")
 
     def _stop_recorder_service(self):
         try:
@@ -490,6 +459,7 @@ class LivePage(QWidget):
 
     def _apply_remote_state_async(self, stream_enabled: bool, paused: bool):
         if self._remote_state_update_in_progress:
+            self._pending_state = (stream_enabled, paused)
             return
         session = self.session if isinstance(self.session, dict) else auth_client.load_session()
         if not isinstance(session, dict):
@@ -524,6 +494,10 @@ class LivePage(QWidget):
 
     def _on_remote_state_result(self, payload):
         self._remote_state_update_in_progress = False
+        if self._pending_state is not None:
+            state, self._pending_state = self._pending_state, None
+            self._apply_remote_state_async(*state)
+            return
         if not isinstance(payload, dict):
             return
         status = payload.get("status")
@@ -633,7 +607,7 @@ class LivePage(QWidget):
                 if isinstance(updated_camera, dict) and isinstance(self.session, dict):
                     self.session["camera"] = updated_camera
             except PermissionError as exc:
-                self._emit_session_invalid(str(exc))
+                self.session_sync_result.emit({"status":"invalid", "reason":str(exc)})
             except Exception as exc:
                 self._log_activity(
                     event_key=f"toggle:{toggle_key}:sync_error",
@@ -704,6 +678,7 @@ class LivePage(QWidget):
         self.worker = worker
 
     def _handle_worker_start_error(self, exc):
+        self._manual_stop_override = True
         self.worker = None
         self.feed_state = "inactive"
         self.people_label.setText("People: 0")
@@ -991,6 +966,7 @@ class LivePage(QWidget):
             self._apply_remote_state_async(False, False)
 
     def stop_worker(self):
+        self._recorder_service.close()
         # Called by window close handler.
         if hasattr(self, "sync_timer") and self.sync_timer.isActive():
             self.sync_timer.stop()
@@ -1083,7 +1059,10 @@ class LivePage(QWidget):
             cooldown_key="identity",
             now=now,
         )
-        if str(role or "user").lower() == "blacklist":
+        if str(role or "user").lower() != "blacklist":
+            self._push_alert_async("face_detected", f"User detected: {user_id}", confidence, user_id,
+                                   frame if self.screenshot.isChecked() else None)
+        else:
             self._push_alert_async(
                 alert_type="threat",
                 message=f"Blacklisted person detected: {user_id}{confidence_text}",

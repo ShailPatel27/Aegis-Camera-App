@@ -1,3 +1,4 @@
+import threading
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import (
     QWidget,
@@ -15,10 +16,12 @@ from app.services.auth_client import auth_client
 
 class AuthPage(QWidget):
     auth_success = pyqtSignal(dict)
+    result = pyqtSignal(object)
 
     def __init__(self):
         super().__init__()
         self._build_ui()
+        self.result.connect(self._complete)
 
     def _build_ui(self):
         self.setStyleSheet(
@@ -50,7 +53,7 @@ class AuthPage(QWidget):
 
         title = QLabel("AEGIS CAMERA LOGIN")
         title.setStyleSheet("font-size: 24px; font-weight: 800;")
-        subtitle = QLabel("Sign in or create an account to continue.")
+        subtitle = QLabel("Use the same account as the web monitor. Your camera stays off until you start the feed.")
         subtitle.setStyleSheet("color: #94a3b8;")
         root.addWidget(title, alignment=Qt.AlignHCenter)
         root.addWidget(subtitle, alignment=Qt.AlignHCenter)
@@ -116,6 +119,7 @@ class AuthPage(QWidget):
             "QPushButton:hover { background-color: #15803d; }"
         )
         self.login_btn.clicked.connect(self._do_login)
+        self.login_password.returnPressed.connect(self.login_btn.click)
         btn_row.addWidget(self.login_btn)
         layout.addLayout(btn_row)
         layout.addStretch()
@@ -145,6 +149,7 @@ class AuthPage(QWidget):
             "QPushButton:hover { background-color: #1e40af; }"
         )
         self.signup_btn.clicked.connect(self._do_signup)
+        self.signup_password.returnPressed.connect(self.signup_btn.click)
         btn_row.addWidget(self.signup_btn)
         layout.addLayout(btn_row)
         layout.addStretch()
@@ -155,36 +160,48 @@ class AuthPage(QWidget):
 
     def _do_login(self):
         email = self.login_email.text().strip()
-        password = self.login_password.text().strip()
+        password = self.login_password.text()
         if not email or not password:
             self._set_status("Please enter email and password.")
             return
-        try:
-            session = auth_client.login(email, password)
-            session = self._ensure_camera_named(session)
-            if not session:
-                return
-            self._set_status("Login successful.", ok=True)
-            self.auth_success.emit(session)
-        except Exception as exc:
-            self._set_status(str(exc))
+        self._submit(auth_client.login, email, password)
 
     def _do_signup(self):
         name = self.signup_name.text().strip()
         email = self.signup_email.text().strip()
-        password = self.signup_password.text().strip()
+        password = self.signup_password.text()
         if not name or not email or not password:
             self._set_status("Please fill name, email, and password.")
             return
-        try:
-            session = auth_client.register(name, email, password)
-            session = self._ensure_camera_named(session)
-            if not session:
-                return
-            self._set_status("Account created.", ok=True)
+        if len(password) < 10:
+            self._set_status("Use at least 10 characters for your password.")
+            return
+        self._submit(auth_client.register, name, email, password)
+
+    def _submit(self, operation, *args):
+        self.login_btn.setEnabled(False)
+        self.signup_btn.setEnabled(False)
+        self._set_status("Connecting to Aegis...", ok=True)
+
+        def run():
+            try:
+                result = operation(*args)
+            except Exception as exc:
+                result = exc
+            self.result.emit(result)
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _complete(self, session):
+        self.login_btn.setEnabled(True)
+        self.signup_btn.setEnabled(True)
+        if isinstance(session, Exception):
+            self._set_status(str(session))
+        elif session.get("needs_camera_name"):
+            self._ensure_camera_named(session)
+        else:
+            self._set_status("Opening your camera...", ok=True)
             self.auth_success.emit(session)
-        except Exception as exc:
-            self._set_status(str(exc))
 
     def _ensure_camera_named(self, session):
         if not session.get("needs_camera_name"):
@@ -238,4 +255,4 @@ class AuthPage(QWidget):
             self._set_status("Camera name is required.")
             return None
 
-        return auth_client.complete_camera_setup(token, user, camera_name)
+        self._submit(auth_client.complete_camera_setup, token, user, camera_name)

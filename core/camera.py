@@ -5,6 +5,9 @@ class Camera:
     def __init__(self, camera_index=None):
         index = CAMERA_INDEX if camera_index is None else int(camera_index)
         self.cap = cv2.VideoCapture(index)
+        if not self.cap.isOpened():
+            self.release()
+            raise RuntimeError(f"Cannot open camera {index}. Check the selected device and Windows camera permissions.")
 
     def get_frame(self):
         ret, frame = self.cap.read()

@@ -2,8 +2,6 @@ import cv2
 import time
 import re
 import threading
-from datetime import datetime
-from pathlib import Path
 
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QImage, QPixmap
@@ -26,7 +24,6 @@ from config.settings import (
     FACE_PRIMARY_MIN_RELATIVE_AREA,
     FACE_REGISTER_SAMPLES_REQUIRED,
     FACE_RECOGNITION_UNKNOWN_LABEL,
-    FACE_USERS_DIR,
 )
 from core.face_engine import FaceEngine
 from app.services.auth_client import auth_client
@@ -358,21 +355,6 @@ class RegisterPage(QWidget):
         self.set_status("Captured samples cleared.")
         self._log_activity("register:sample:clear", "Captured face samples cleared", "register:sample")
 
-    @staticmethod
-    def _safe_name(name: str) -> str:
-        clean = re.sub(r"[^a-zA-Z0-9_-]+", "_", (name or "").strip())
-        return clean.strip("_") or "user"
-
-    def _save_user_image_local(self, name: str):
-        if self.pending_face_crop is None or self.pending_face_crop.size == 0:
-            return None
-        out_dir = Path(FACE_USERS_DIR)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        fname = f"{self._safe_name(name)}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg"
-        out_path = out_dir / fname
-        cv2.imwrite(str(out_path), self.pending_face_crop)
-        return str(out_path)
-
     def save_user(self):
         if self._save_in_progress:
             self.set_status("Save already in progress. Please wait...")
@@ -385,13 +367,11 @@ class RegisterPage(QWidget):
             return
 
         role = "user"
-        local_image_path = self._save_user_image_local(name)
         try:
             saved_name = self.face_engine.register_user(
                 name,
                 self.pending_embeddings,
                 role=role,
-                image_path=local_image_path,
             )
         except ValueError as exc:
             self.set_status(str(exc))
@@ -416,16 +396,15 @@ class RegisterPage(QWidget):
 
         threading.Thread(
             target=self._sync_face_profile_worker,
-            args=(saved_name, role, centroid, face_crop),
+            args=(saved_name, role, centroid, face_crop, auth_client.load_session()),
             daemon=True,
         ).start()
 
-    def _sync_face_profile_worker(self, saved_name, role, centroid, face_crop):
+    def _sync_face_profile_worker(self, saved_name, role, centroid, face_crop, session):
         result = {"saved_name": saved_name, "ok": False, "message": ""}
         try:
-            session = auth_client.load_session()
             if session and centroid is not None:
-                image_url = auth_client.upload_face_image(session, saved_name, face_crop)
+                image_url = auth_client._jpeg(face_crop)
                 auth_client.sync_face_profile(
                     session,
                     saved_name,
@@ -433,12 +412,6 @@ class RegisterPage(QWidget):
                     role=role,
                     image_url=image_url,
                 )
-                if (
-                    saved_name in self.face_engine.registry
-                    and isinstance(self.face_engine.registry[saved_name], dict)
-                ):
-                    self.face_engine.registry[saved_name]["image_url"] = image_url
-                    self.face_engine._save_registry()
                 result["ok"] = True
                 result["message"] = "synced to monitor"
             else:
@@ -468,6 +441,11 @@ class RegisterPage(QWidget):
             self.set_status("Invalid user selected.")
             return
 
+        try:
+            auth_client.delete_face(auth_client.load_session(), name)
+        except Exception:
+            self.set_status("Could not remove this face from the monitor. Try again when connected.")
+            return
         deleted = self.face_engine.delete_user(name)
         if deleted:
             self.refresh_users()

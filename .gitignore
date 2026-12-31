@@ -76,3 +76,7 @@ Thumbs.db
 
 # Users
 /data
+!aegis_camera.spec
+!tests/
+!tests/*.py
+release/

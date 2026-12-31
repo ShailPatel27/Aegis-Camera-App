@@ -1,73 +1,32 @@
-import json
-import os
 import re
 import subprocess
 import threading
 import time
-from io import BytesIO
 from pathlib import Path
 from queue import Empty, Full, Queue
 from typing import Optional, Tuple
 
 import cv2
-from dotenv import load_dotenv
-from supabase import create_client
+from app.services.auth_client import auth_client
 
 from config.settings import FFMPEG_PATH, RECORD_CHUNK_SECONDS, RECORD_FPS
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-load_dotenv(PROJECT_ROOT / ".env")
-
-SUPABASE_URL = os.getenv("SUPABASE_URL")
-SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_ANON_KEY")
 
 FPS = RECORD_FPS
 CHUNK_SECONDS = RECORD_CHUNK_SECONDS
 FRAMES_PER_CHUNK = FPS * CHUNK_SECONDS
-RETENTION_SECONDS = 5 * 60
 MAX_QUEUE_CHUNKS = 8
 MAX_UPLOAD_LAG_SECONDS = max(30, CHUNK_SECONDS * 6)
 LOCAL_CHUNK_MAX_AGE_SECONDS = max(90, CHUNK_SECONDS * 12)
-LOCAL_CHUNKS_DIR = PROJECT_ROOT / "data" / "chunks"
-SESSION_PATH = PROJECT_ROOT / "data" / "auth" / "session.json"
-
-
-def _resolve_ffmpeg_path() -> str:
-    ffmpeg_path = Path(FFMPEG_PATH)
-    if ffmpeg_path.is_absolute():
-        return str(ffmpeg_path)
-    return str((PROJECT_ROOT / ffmpeg_path).resolve())
-
-
-def _safe_path_part(value: str, fallback: str) -> str:
-    cleaned = (value or "").strip().replace("\\", "_").replace("/", "_")
-    return cleaned or fallback
-
-
-def _load_session_context() -> Tuple[str, str]:
-    if not SESSION_PATH.exists():
-        raise RuntimeError("Session file missing. Login first.")
-
-    payload = json.loads(SESSION_PATH.read_text(encoding="utf-8"))
-    camera = payload.get("camera", {}) if isinstance(payload, dict) else {}
-    raw_camera_id = str(camera.get("id") or "").strip()
-    if not raw_camera_id:
-        raise RuntimeError("Camera id missing in session.")
-
-    camera_id = _safe_path_part(raw_camera_id, "camera")
-    bucket_name = re.sub(r"[^a-z0-9_-]", "-", camera_id.lower()).strip("-")
-    if not bucket_name:
-        raise RuntimeError("Invalid camera id for bucket name.")
-
-    return raw_camera_id, bucket_name
+LOCAL_CHUNKS_DIR = Path.cwd() / "data" / "chunks"
 
 
 class ChunkRecorderService:
-    def __init__(self):
-        self.supabase = None
-        self.bucket_name: Optional[str] = None
+    def __init__(self, on_error=print):
+        self._on_error = on_error
+        self._closed = threading.Event()
+        self._last_frame_at = 0.0
         self.camera_id: Optional[str] = None
-        self.prefix = "stream-chunks"
+        self.token = None
         self.running = False
 
         self.writer = None
@@ -109,89 +68,17 @@ class ChunkRecorderService:
         self._safe_unlink(mp4_path)
         print(f"Dropped local chunk ({reason}): chunk_{timestamp}")
 
-    def _get_supabase(self):
-        if self.supabase is not None:
-            return self.supabase
-        if not SUPABASE_URL or not SUPABASE_KEY:
-            raise RuntimeError("Missing SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY/SUPABASE_ANON_KEY in .env")
-        self.supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
-        return self.supabase
-
-    def _ensure_bucket_and_prefix(self, bucket_name: str, prefix: str) -> None:
-        storage = self._get_supabase().storage
-        bucket_exists = False
-        try:
-            existing = storage.list_buckets()
-            if isinstance(existing, list):
-                bucket_exists = any(isinstance(b, dict) and b.get("name") == bucket_name for b in existing)
-        except Exception as exc:
-            print("Bucket discovery failed:", exc)
-
-        if not bucket_exists:
-            try:
-                storage.create_bucket(
-                    bucket_name,
-                    name=bucket_name,
-                    options={"public": True, "file_size_limit": 52428800},
-                )
-                print("Created bucket:", bucket_name)
-            except Exception as exc:
-                if "exists" not in str(exc).lower():
-                    print("Bucket create failed:", exc)
-
-        try:
-            storage.from_(bucket_name).upload(
-                f"{prefix}/_init.txt",
-                BytesIO(b"stream-chunks initialized"),
-                {"content-type": "application/octet-stream", "upsert": "true"},
-            )
-            print("Initialized folder marker:", f"{bucket_name}/{prefix}/_init.txt")
-        except Exception as exc:
-            print("Folder marker upload skipped:", exc)
-
-    def _cleanup_remote_chunks(self, bucket_name: str, prefix: str, current_ts: int) -> None:
-        cutoff_ts = current_ts - RETENTION_SECONDS
-        storage = self._get_supabase().storage.from_(bucket_name)
-        try:
-            entries = storage.list(
-                prefix,
-                {"limit": 1000, "offset": 0, "sortBy": {"column": "name", "order": "asc"}},
-            )
-        except Exception:
-            return
-
-        if not isinstance(entries, list):
-            return
-
-        delete_paths = []
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            name = str(entry.get("name", ""))
-            match = re.match(r"^chunk_(\d+)\.mp4$", name)
-            if not match:
-                continue
-            ts = int(match.group(1))
-            if ts <= cutoff_ts:
-                delete_paths.append(f"{prefix}/{name}")
-
-        if not delete_paths:
-            return
-
-        try:
-            storage.remove(delete_paths)
-            print(f"Cleanup removed {len(delete_paths)} old chunk(s)")
-        except Exception:
-            pass
-
     def start(self) -> None:
         if self.running:
             return
-        self.camera_id, self.bucket_name = _load_session_context()
-        self._cleanup_local_chunks(force_all=True)
-        self._ensure_bucket_and_prefix(self.bucket_name, self.prefix)
+        session = auth_client.load_session()
+        if not session or not session["camera"].get("id"):
+            raise RuntimeError("Sign in to a camera first.")
+        self.camera_id = session["camera"]["id"]
+        self.token = session["token"]
+        self._cleanup_local_chunks()
         self.running = True
-        print(f"Recorder started for camera {self.camera_id} -> bucket {self.bucket_name}/{self.prefix}")
+        print(f"Recorder started for camera {self.camera_id}")
 
     def stop(self) -> None:
         if not self.running:
@@ -200,15 +87,23 @@ class ChunkRecorderService:
         self._enqueue_control(None)
         print("Recorder stopped")
 
+    def close(self):
+        self.stop()
+        self._closed.set()
+
     def add_frame(self, frame) -> None:
-        if not self.running or self.bucket_name is None:
+        if not self.running or self.camera_id is None:
             return
         if frame is None:
             return
+        now = time.monotonic()
+        if now < self._last_frame_at + 1 / FPS:
+            return
+        self._last_frame_at = max(now - 0.05, self._last_frame_at + 1 / FPS)
         self._enqueue_frame(frame)
 
     def _start_new_chunk(self, size: Tuple[int, int]) -> None:
-        self.current_chunk_ts = int(time.time())
+        self.current_chunk_ts = max(self.current_chunk_ts + 1, int(time.time()))
         self.current_avi_path = LOCAL_CHUNKS_DIR / f"chunk_{self.current_chunk_ts}.avi"
         self.current_size = size
         self.frame_count = 0
@@ -221,7 +116,7 @@ class ChunkRecorderService:
         print("Chunk started:", self.current_avi_path.as_posix())
 
     def _finalize_current_chunk(self) -> None:
-        if self.writer is None or self.current_avi_path is None or self.bucket_name is None:
+        if self.writer is None or self.current_avi_path is None or self.camera_id is None:
             return
 
         self.writer.release()
@@ -229,7 +124,7 @@ class ChunkRecorderService:
 
         if self.frame_count > 0:
             print("Chunk recorded:", self.current_avi_path.as_posix())
-            task = (self.current_avi_path, self.current_chunk_ts, self.bucket_name, self.prefix)
+            task = (self.current_avi_path, self.current_chunk_ts, self.camera_id, self.token)
             while self.task_queue.full():
                 try:
                     old_task = self.task_queue.get_nowait()
@@ -280,13 +175,18 @@ class ChunkRecorderService:
 
     def _frame_writer_worker(self) -> None:
         while True:
-            item = self.frame_queue.get()
+            try:
+                item = self.frame_queue.get(timeout=1)
+            except Empty:
+                if self._closed.is_set():
+                    return
+                continue
             try:
                 if item is None:
                     self._finalize_current_chunk()
                     continue
 
-                if not self.running or self.bucket_name is None:
+                if not self.running or self.camera_id is None:
                     continue
 
                 frame = item
@@ -304,15 +204,18 @@ class ChunkRecorderService:
 
                 if self.frame_count >= FRAMES_PER_CHUNK:
                     self._finalize_current_chunk()
-                    self._start_new_chunk((w, h))
             finally:
                 self.frame_queue.task_done()
 
     def _encode_and_upload_worker(self) -> None:
         while True:
-            avi_path, timestamp, bucket_name, prefix = self.task_queue.get()
+            try:
+                avi_path, timestamp, camera_id, token = self.task_queue.get(timeout=1)
+            except Empty:
+                if self._closed.is_set() and not self.frame_worker_thread.is_alive():
+                    return
+                continue
             mp4_path = avi_path.with_suffix(".mp4")
-            remote_path = f"{prefix}/chunk_{timestamp}.mp4"
             try:
                 age_seconds = int(time.time()) - int(timestamp)
                 if age_seconds > MAX_UPLOAD_LAG_SECONDS:
@@ -321,12 +224,13 @@ class ChunkRecorderService:
 
                 subprocess.run(
                     [
-                        _resolve_ffmpeg_path(),
+                        FFMPEG_PATH,
                         "-y",
                         "-i",
                         str(avi_path),
                         "-r",
                         str(FPS),
+                        "-vf", "scale=trunc(min(1280\\,iw)/2)*2:-2",
                         "-preset",
                         "ultrafast",
                         "-tune",
@@ -336,31 +240,31 @@ class ChunkRecorderService:
                         "-profile:v",
                         "baseline",
                         "-level",
-                        "3.0",
+                        "3.1",
                         "-movflags",
-                        "frag_keyframe+empty_moov+default_base_moof",
+                        "+faststart",
                         "-vcodec",
                         "libx264",
                         str(mp4_path),
                     ],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    timeout=25,
+                    check=True,
                 )
-
-                if mp4_path.exists():
-                    with mp4_path.open("rb") as fp:
-                        self._get_supabase().storage.from_(bucket_name).upload(
-                            remote_path,
-                            fp,
-                            {"content-type": "video/mp4"},
-                        )
-                    print("Uploaded:", f"{bucket_name}/{remote_path}")
-                    self._cleanup_remote_chunks(bucket_name, prefix, timestamp)
-                else:
-                    print("Encode failed; mp4 missing for:", avi_path.as_posix())
+                if not self.running or self._closed.is_set():
+                    continue
+                with mp4_path.open("rb") as fp:
+                    response = auth_client._request(
+                        "POST", f"/api/cameras/{camera_id}/chunks",
+                        headers={"Authorization": f"Bearer {token}", "Content-Type": "video/mp4"},
+                        data=fp, timeout=20,
+                    )
+                    response.raise_for_status()
             except Exception as exc:
-                print("Chunk processing failed:", exc)
+                if not self._closed.is_set():
+                    self._on_error(f"Video upload failed: {exc}")
             finally:
                 self._safe_unlink(avi_path)
                 self._safe_unlink(mp4_path)

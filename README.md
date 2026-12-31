@@ -1,76 +1,23 @@
-# AEGIS Camera App
+# Aegis Camera
 
-AEGIS Camera is the desktop capture and AI node for the AEGIS system.  
-It runs on Windows, controls local camera feed, performs detections, and syncs events/chunks to the Monitor backend.
+[Download Aegis Camera for Windows](https://github.com/ShailPatel27/Aegis-Camera-App/releases/latest/download/Aegis-Camera-Setup.exe) ? [Open the web monitor](https://me.lenex.dev/aegis)
 
-## What It Does
+Install on the Windows 10 or 11 x64 computer connected to the camera. Sign in with the account you use in the monitor, give the device a name, select the correct input and press **Start Feed**. The camera is off at launch. On the web, open **Live Monitoring** after the first five-second segment has uploaded. Save a recovery key under **Settings** on the web.
 
-- Live camera feed with start/pause/stop
-- AI toggles (intrusion, crowd, vehicle, threat, motion, loiter, emergency, face recognition)
-- Face registration and local face database
-- Chunk recording/upload pipeline
-- Alert and analytics sync to monitor backend
+- **Pause** releases the webcam until resumed. **Stop Feed** on the PC requires a local restart.
+- The PC performs detection and sends video, counts and alerts through the authenticated API. Enroll faces only with permission. Alert snapshots are optional.
+- Sign out before giving a PC to someone else. The installer keeps user data under `%LOCALAPPDATA%\Aegis Camera\data` across upgrades and uninstallation. Delete that folder if you want to remove local logs, configuration and session data.
+- A session expires after 30 days. Sign in again to reconnect.
 
-## Project Layout
+## Development
 
-- `main.py`: app entry point
-- `app/`: UI pages and app services
-- `core/`: AI worker, detector, motion, face engine
-- `config/settings.py`: runtime settings and defaults
-- `models/`: YOLO / landmark models
-- `bin/`: ffmpeg binary
-- `data/`: local runtime data (faces, logs, chunks, auth)
+Use 64-bit Python 3.11. See [Windows build instructions](WINDOWS_BUNDLE.md) for the required local model files and encoder. No Supabase or server credentials belong in the desktop project.
 
-## Run (Development)
-
-1. Create and activate venv
 ```powershell
 python -m venv venv
-.\venv\Scripts\Activate.ps1
+venv\Scripts\python.exe -m pip install -r requirements.txt
+venv\Scripts\python.exe main.py --self-test
+venv\Scripts\python.exe main.py
 ```
 
-2. Install dependencies
-```powershell
-pip install -r requirements.txt
-```
-
-3. Configure `.env` (backend URL, Supabase keys if used)
-
-4. Start app
-```powershell
-python main.py
-```
-
-## Build Windows EXE (Double-click App)
-
-This repo includes PyInstaller setup.
-
-1. Ensure dependencies are installed in `venv`
-2. Build:
-```powershell
-build_windows.bat
-```
-
-3. Output:
-- `dist\AEGIS Camera\AEGIS Camera.exe`
-
-4. Run:
-- Double-click `AEGIS Camera.exe`
-
-## Create Desktop Icon (Shortcut)
-
-After build:
-
-1. Open `dist\AEGIS Camera\`
-2. Right-click `AEGIS Camera.exe` -> `Send to` -> `Desktop (create shortcut)`
-3. On Desktop, rename shortcut to `AEGIS Camera`
-4. (Optional) Right-click shortcut -> `Properties` -> `Change Icon` and choose:
-- `assets\icons\icon.ico`
-
-Now you can start AEGIS Camera with one desktop double-click.
-
-## Notes
-
-- When packaged, app auto-sets working directory to executable location, so relative paths keep working.
-- If models/assets/config change, rebuild the EXE.
-
+For the local [monitor Worker](https://github.com/ShailPatel27/Aegis), set `MONITOR_BACKEND_URL=http://127.0.0.1:8791/aegis` in a development-only `.env` file. Run `venv\Scripts\python.exe -m unittest discover -s tests -v` against that local server. Tests create synthetic accounts and do not open the webcam.

@@ -1,3 +1,9 @@
+import json
+from pathlib import Path
+
+RESOURCES = Path(__file__).resolve().parents[1]
+SETTINGS_PATH = Path("data/settings.json")
+
 # Detection toggles (defaults)
 DEFAULT_INTRUSION = True
 DEFAULT_CROWD = True
@@ -12,7 +18,7 @@ DEFAULT_FACE_RECOGNITION = True
 CAMERA_INDEX = 0
 
 # YOLO / Detection
-YOLO_MODEL_PATH = "models/yolov8n.pt"
+YOLO_MODEL_PATH = str(RESOURCES / "models/yolov8n.pt")
 YOLO_INFERENCE_FRAME_SKIP = 5
 YOLO_MIN_CONFIDENCE = 0.35
 DETECTION_CONFIRM_FRAMES = 2
@@ -67,7 +73,7 @@ ACTIVITY_LOG_COOLDOWNS = {
 # Recording / chunk upload pipeline
 RECORD_FPS = 10
 RECORD_CHUNK_SECONDS = 5
-FFMPEG_PATH = "./bin/ffmpeg.exe"
+FFMPEG_PATH = str(RESOURCES / "bin/ffmpeg.exe")
 
 # Face recognition/event dedupe (used as we add identity features)
 IDENTITY_EVENT_COOLDOWN_SECONDS = 30
@@ -104,7 +110,7 @@ THREAT_MIN_CONFIDENCE = 0.55
 EMERGENCY_PATTERN_PATH = "data/emergency/pattern.json"
 EMERGENCY_PATTERN_STEPS = 4
 EMERGENCY_FINGER_NAMES = ("thumb", "index", "middle", "ring", "pinky")
-EMERGENCY_HAND_LANDMARKER_MODEL_PATH = "models/hand_landmarker.task"
+EMERGENCY_HAND_LANDMARKER_MODEL_PATH = str(RESOURCES / "models/hand_landmarker.task")
 EMERGENCY_RESET_TIMEOUT_SECONDS = 8
 EMERGENCY_HAND_MAX_NUM = 1
 EMERGENCY_MIN_DETECTION_CONFIDENCE = 0.6
@@ -130,19 +136,23 @@ SETTINGS_EDITABLE_KEYS = (
     "EMERGENCY_RESET_TIMEOUT_SECONDS",
 )
 
-SETTINGS_FACTORY_DEFAULTS = {
-    "CAMERA_INDEX": 0,
-    "FRAME_INTERVAL_MS": 60,
-    "IDLE_FRAME_INTERVAL_MS": 60,
-    "YOLO_INFERENCE_FRAME_SKIP": 5,
-    "YOLO_MIN_CONFIDENCE": 0.35,
-    "CROWD_THRESHOLD": 3,
-    "LOITER_DWELL_SECONDS": 60,
-    "THREAT_MIN_CONFIDENCE": 0.55,
-    "MOTION_THRESHOLD": 25,
-    "MOTION_MIN_AREA": 1500,
-    "FACE_RECOGNITION_FRAME_SKIP": 4,
-    "FACE_RECOGNITION_THRESHOLD": 0.86,
-    "FACE_REGISTER_SAMPLES_REQUIRED": 5,
-    "EMERGENCY_RESET_TIMEOUT_SECONDS": 4,
-}
+SETTINGS_FACTORY_DEFAULTS = {key: globals()[key] for key in SETTINGS_EDITABLE_KEYS}
+
+
+def save_settings(values):
+    SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SETTINGS_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps({k: values[k] for k in SETTINGS_EDITABLE_KEYS if k in values}), encoding="utf-8")
+    tmp.replace(SETTINGS_PATH)
+
+
+try:
+    _values = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+    if isinstance(_values, dict):
+        for _key, _default in SETTINGS_FACTORY_DEFAULTS.items():
+            _value = _values.get(_key)
+            if type(_value) is type(_default) and 0 <= _value <= 1000000:
+                if _value or _key == "CAMERA_INDEX":
+                    globals()[_key] = _value
+except (OSError, ValueError):
+    pass
